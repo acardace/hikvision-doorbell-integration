@@ -4,7 +4,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import tempfile
 from typing import Any
 
 import voluptuous as vol
@@ -51,7 +50,10 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # Test connection to server
     try:
-        await coordinator.async_test_connection()
+        if not await coordinator.async_test_connection():
+            raise ConfigEntryNotReady(f"Server at {server_url} is unhealthy")
+    except ConfigEntryNotReady:
+        raise
     except Exception as err:
         _LOGGER.error("Failed to connect to server: %s", err)
         raise ConfigEntryNotReady(f"Cannot connect to server at {server_url}") from err
@@ -68,41 +70,25 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     async def handle_play_file(call: ServiceCall) -> None:
         """Handle play_file service call.
 
-        Sends audio file to the doorbell speaker. If the file is not in WAV format,
-        it will be converted to G.711 µ-law using ffmpeg.
-        The server handles session management automatically.
+        Converts audio file to raw G.711 µ-law (8kHz mono) using ffmpeg and
+        sends it to the doorbell speaker. Pre-encoded .ulaw/.mulaw files are
+        sent as-is. The server handles session management automatically.
         """
         coordinator = _get_coordinator_from_entity(hass, call.data["entity_id"])
         audio_file = call.data[ATTR_AUDIO_FILE]
 
-        # Ensure file exists and is readable
-        if not os.path.isfile(audio_file):
+        # Ensure file exists without blocking the event loop
+        if not await hass.async_add_executor_job(os.path.isfile, audio_file):
             raise HomeAssistantError(f"Audio file not found: {audio_file}")
 
-        # Check if file is already in WAV format
-        is_wav = audio_file.lower().endswith(".wav")
-
-        if is_wav:
-            # Use the file directly without conversion
-            _LOGGER.debug("File is already in WAV format, skipping conversion")
-            if not await coordinator.async_send_audio_file(audio_file):
-                raise HomeAssistantError("Failed to send audio file")
+        if audio_file.lower().endswith((".ulaw", ".mulaw")):
+            _LOGGER.debug("File is raw G.711 µ-law, skipping ffmpeg conversion")
+            audio_data = await hass.async_add_executor_job(_read_file_bytes, audio_file)
         else:
-            # Convert audio file to G.711 µ-law using ffmpeg
-            converted_file = None
-            try:
-                converted_file = await _convert_audio_to_ulaw(hass, audio_file)
+            audio_data = await _convert_audio_to_ulaw(audio_file)
 
-                # Send converted audio file
-                if not await coordinator.async_send_audio_file(converted_file):
-                    raise HomeAssistantError("Failed to send audio file")
-            finally:
-                # Clean up temporary converted file
-                if converted_file and os.path.exists(converted_file):
-                    try:
-                        os.unlink(converted_file)
-                    except OSError as err:
-                        _LOGGER.warning("Failed to delete temporary file %s: %s", converted_file, err)
+        if not await coordinator.async_send_audio_bytes(audio_data):
+            raise HomeAssistantError("Failed to send audio file")
 
     async def handle_abort(call: ServiceCall) -> None:
         """Handle abort service call.
@@ -150,58 +136,49 @@ def _get_coordinator_from_entity(hass: HomeAssistant, entity_id: str) -> Hikvisi
     return hass.data[DOMAIN][entity_entry.config_entry_id]
 
 
-async def _convert_audio_to_ulaw(hass: HomeAssistant, input_file: str) -> str:
-    """Convert audio file to G.711 µ-law format using ffmpeg.
+def _read_file_bytes(path: str) -> bytes:
+    """Read file contents synchronously (intended for executor)."""
+    with open(path, "rb") as f:
+        return f.read()
 
-    Returns path to the converted temporary file.
-    """
-    # Create temporary file for converted audio
-    temp_fd, temp_path = tempfile.mkstemp(suffix=".wav", prefix="doorbell_")
-    os.close(temp_fd)
+
+async def _convert_audio_to_ulaw(input_file: str) -> bytes:
+    """Convert audio file to raw G.711 µ-law (8kHz mono) bytes using ffmpeg."""
+    ffmpeg_cmd = [
+        "ffmpeg",
+        "-i", input_file,
+        "-acodec", "pcm_mulaw",
+        "-ar", "8000",
+        "-ac", "1",
+        "-f", "mulaw",
+        "-",
+    ]
+
+    _LOGGER.debug("Running ffmpeg: %s", " ".join(ffmpeg_cmd))
 
     try:
-        # ffmpeg command to convert to G.711 µ-law
-        # -acodec pcm_mulaw: G.711 µ-law codec
-        # -ar 8000: 8kHz sample rate (required for G.711)
-        # -ac 1: mono audio
-        # -f wav: WAV container format
-        ffmpeg_cmd = [
-            "ffmpeg",
-            "-i", input_file,
-            "-acodec", "pcm_mulaw",
-            "-ar", "8000",
-            "-ac", "1",
-            "-f", "wav",
-            "-y",  # Overwrite output file
-            temp_path
-        ]
-
-        _LOGGER.debug("Running ffmpeg: %s", " ".join(ffmpeg_cmd))
-
-        # Run ffmpeg
         process = await asyncio.create_subprocess_exec(
             *ffmpeg_cmd,
             stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
+            stderr=asyncio.subprocess.PIPE,
         )
 
         stdout, stderr = await process.communicate()
 
         if process.returncode != 0:
-            error_msg = stderr.decode() if stderr else "Unknown error"
+            error_msg = stderr.decode(errors="replace") if stderr else "Unknown error"
             _LOGGER.error("ffmpeg conversion failed: %s", error_msg)
             raise HomeAssistantError(f"Audio conversion failed: {error_msg}")
 
-        _LOGGER.debug("Audio file converted successfully to %s", temp_path)
-        return temp_path
+        if not stdout:
+            raise HomeAssistantError("Audio conversion produced empty output")
 
+        _LOGGER.debug("Audio file converted successfully (%d bytes)", len(stdout))
+        return stdout
+
+    except HomeAssistantError:
+        raise
     except Exception as err:
-        # Clean up temp file on error
-        if os.path.exists(temp_path):
-            try:
-                os.unlink(temp_path)
-            except OSError:
-                pass
         raise HomeAssistantError(f"Failed to convert audio: {err}") from err
 
 

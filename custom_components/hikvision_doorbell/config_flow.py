@@ -31,7 +31,10 @@ async def validate_input(hass: HomeAssistant, data: dict[str, Any]) -> dict[str,
     coordinator = HikvisionDoorbellCoordinator(hass, data[CONF_SERVER_URL])
 
     try:
-        await coordinator.async_test_connection()
+        if not await coordinator.async_test_connection():
+            raise CannotConnect
+    except CannotConnect:
+        raise
     except Exception as err:
         _LOGGER.error("Cannot connect to server: %s", err)
         raise CannotConnect from err
